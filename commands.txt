@@ -1,0 +1,145 @@
+Quick plan (what you’ll do)
+
+Start Docker Desktop on Windows & enable WSL integration.
+
+Confirm Docker works in WSL.
+
+Start the Kafka stack with docker compose.
+
+Check Kafka is listening on localhost:9092.
+
+Activate your Python venv and run the consumer.
+
+Run the producer (to send sample flows).
+
+Run Streamlit dashboard.
+
+Troubleshoot common errors.
+
+Step 0 — Open things in the right order (important)
+
+Start Docker Desktop in Windows first (click Start → Docker Desktop). Wait until the icon shows running.
+
+Then open VS Code or WSL terminal.
+
+This ensures WSL integration works smoothly.
+
+1) Enable WSL integration in Docker Desktop (one-time / if needed)
+
+Open Docker Desktop → Settings → Resources → WSL Integration → turn ON integration for your Ubuntu distro (e.g. Ubuntu, Ubuntu-22.04). Click Apply & Restart if prompted.
+
+2) Confirm Docker CLI works in WSL
+
+Open your WSL terminal (or VS Code WSL terminal) and run:
+
+# check docker is available and Docker Desktop server is reachable
+
+docker version
+docker ps --format "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"
+
+
+Good: shows Client and Server and docker ps runs (may show containers).
+If you get: The command 'docker' could not be found → go back to Docker Desktop and enable WSL integration.
+
+3) Start Kafka stack (docker compose)
+
+In WSL:
+
+cd ~/IDS-PROJECT/docker
+docker compose up -d
+docker compose ps
+
+
+Good: you should see kafka, zookeeper, (and kafdrop) Up and kafka should show a port mapping like 0.0.0.0:9092->9092/tcp.
+
+If a container exits or errors:
+
+docker compose logs -f kafka --tail 200
+docker compose logs -f zookeeper --tail 200
+
+
+Paste the errors if you need help — common fixes follow below.
+
+4) Confirm Kafka broker is reachable from WSL
+
+Run:
+
+ss -ltnp | grep 9092 || true
+
+
+You should see a LISTEN on *:9092.
+
+Quick Python check:
+
+python - <<'PY'
+from kafka import KafkaProducer
+try:
+    p = KafkaProducer(bootstrap_servers='localhost:9092', request_timeout_ms=5000)
+    p.close()
+    print("OK: connected to localhost:9092")
+except Exception as e:
+    print("CONNECT ERROR:", repr(e))
+PY
+
+
+OK means your Python client can reach Kafka. If not, try host.docker.internal:9092 or 127.0.0.1:9092 (see troubleshooting).
+
+5) Activate your project venv & ensure deps
+
+From project root:
+
+cd ~/IDS-PROJECT
+
+# activate venv (WSL)
+source .venv/bin/activate
+
+# quick checks
+which python
+python -V
+
+# make sure required packages are installed (do once)
+pip install -r requirements.txt      # if you have a requirements file
+# or at least:
+pip install kafka-python joblib scikit-learn streamlit pandas
+
+6) Start the consumer (reads Kafka, writes predictions.log)
+
+Always run from project root (~/IDS-PROJECT), so src imports work:
+
+cd ~/IDS-PROJECT
+source .venv/bin/activate
+python -m src.kafka_consumer
+
+
+Leave this terminal open. It prints Normal: ... and ALERT -> ... and writes predictions.log and alerts.log.
+
+If you see NoBrokersAvailable — Kafka not reachable: re-check Step 4.
+
+If you see Missing model files, run your training script first:
+
+python -m src.train_offline
+
+
+(or ensure models/*.joblib exist)
+
+7) Start the producer (send sample flows)
+
+Open a new terminal (still WSL or VS Code), activate venv, then:
+
+cd ~/IDS-PROJECT
+source .venv/bin/activate
+python -m src.kafka_producer --csv data/sample_cicids_small.csv --delay 0.12
+
+
+This will start sending flows to Kafka (you’ll see Sent X/500 - label=...). Consumer terminal should start processing them.
+
+8) Start Streamlit dashboard
+
+In another terminal:
+
+cd ~/IDS-PROJECT
+source .venv/bin/activate
+streamlit run streamlit_app.py --server.address=0.0.0.0 --server.port=8501
+
+
+Open http://localhost:8501 in your Windows browser. If you used --server.address=0.0.0.0 it still maps to localhost on Windows.
