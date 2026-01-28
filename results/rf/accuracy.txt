@@ -1,0 +1,2 @@
+Training Accuracy: 1.0000
+Testing Accuracy : 0.9997
