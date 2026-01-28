@@ -1,102 +1,157 @@
-import streamlit as st
 import json
 import time
-from datetime import datetime
-from pathlib import Path
+import threading
+from collections import deque
 
-LOG_FILE = Path("predictions.log")
+import streamlit as st
+import pandas as pd
+from kafka import KafkaConsumer
 
-st.set_page_config(page_title="IDS Live Prediction", layout="centered")
-st.markdown("<h1 style='text-align:center;'>IDS—Live Prediction Dashboard</h1>", unsafe_allow_html=True)
+# =========================
+# CONFIG
+# =========================
+KAFKA_BROKER = "localhost:9092"
+PRED_TOPIC = "network.predictions"   # 🔑 ALL traffic
+ALERT_TOPIC = "network.alerts"        # 🔴 attacks only
 
-def read_last_prediction():
-    if not LOG_FILE.exists():
-        return None
-    try:
-        with open(LOG_FILE, "r") as f:
-            lines = [l.strip() for l in f.readlines() if l.strip()]
-        if not lines:
-            return None
-        return json.loads(lines[-1])
-    except:
-        return None
+MAX_EVENTS = 300
 
-placeholder = st.empty()
+# =========================
+# PAGE SETUP
+# =========================
+st.set_page_config(
+    page_title="IDS – Live Prediction Dashboard",
+    layout="wide"
+)
 
-while True:
-    record = read_last_prediction()
-    if record is None:
-        placeholder.info("Waiting for live predictions...")
-        time.sleep(1)
-        continue
+st.title("🛡️ IDS – Live Network Monitoring")
+st.caption("Wireshark → Kafka → ML → Streamlit")
 
-    pred = record.get("pred", "unknown").lower()
-    score = float(record.get("score", 0.0))
-    flow = record.get("flow", {})
+# =========================
+# SESSION STATE
+# =========================
+if "events" not in st.session_state:
+    st.session_state.events = deque(maxlen=MAX_EVENTS)
 
-    src_ip = flow.get("src_ip", "N/A")
-    dst_ip = flow.get("dst_ip", "N/A")
-    dst_port = flow.get("dst_port", "N/A")
-    protocol = flow.get("protocol", "N/A")
-    total_bytes = flow.get("total_bytes", "N/A")
+if "running" not in st.session_state:
+    st.session_state.running = False
 
-    try:
-        time_str = datetime.fromtimestamp(float(record.get("time"))).strftime("%Y-%m-%d %H:%M:%S")
-    except:
-        time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+# =========================
+# KAFKA LISTENER
+# =========================
+def kafka_listener():
+    consumer = KafkaConsumer(
+        PRED_TOPIC,
+        bootstrap_servers=KAFKA_BROKER,
+        auto_offset_reset="latest",
+        value_deserializer=lambda x: json.loads(x.decode("utf-8")),
+        enable_auto_commit=True
+    )
 
-    # Color + label setup
-    if pred == "normal":
-        color = "#16a34a"  # green
-        label = "NORMAL"
+    for msg in consumer:
+        if not st.session_state.running:
+            break
+
+        event = msg.value
+        st.session_state.events.appendleft(event)
+
+    consumer.close()
+
+# =========================
+# CONTROLS
+# =========================
+c1, c2, c3 = st.columns(3)
+
+with c1:
+    if st.button("▶ Start Monitoring"):
+        if not st.session_state.running:
+            st.session_state.running = True
+            threading.Thread(target=kafka_listener, daemon=True).start()
+            st.success("Monitoring started")
+
+with c2:
+    if st.button("⏹ Stop Monitoring"):
+        st.session_state.running = False
+        st.warning("Monitoring stopped")
+
+with c3:
+    if st.button("🧹 Clear"):
+        st.session_state.events.clear()
+        st.info("Cleared")
+
+st.divider()
+
+# =========================
+# NETWORK STATUS
+# =========================
+st.subheader("📡 Network Status")
+
+if not st.session_state.events:
+    st.success("🟢 NORMAL — Live traffic observed, no intrusions detected")
+else:
+    last = st.session_state.events[0]
+    pred = last["prediction"].lower()
+
+    if pred in ("normal", "benign"):
+        st.success("🟢 NORMAL — Benign traffic")
     else:
-        color = "#dc2626"  # red
-        label = pred.upper()
+        st.error("🔴 ATTACK DETECTED")
 
-    # Centered, fixed-size, clean design
-    with placeholder.container():
-        st.markdown(
-            f"""
-            <div style="
-                display:flex;
-                justify-content:center;
-                align-items:center;
-                height:88vh;
-                width:100%;
-            ">
-                <div style="
-                    background-color:{color};
-                    color:white;
-                    padding:50px;
-                    border-radius:28px;
-                    text-align:center;
-                    font-size:22px;
-                    font-weight:600;
-                    line-height:1.6;
-                    width:880px;
-                    min-height:520px;
-                    box-shadow:0 8px 40px rgba(0,0,0,0.35);
-                    transition:none;
-                ">
-                    <div style="
-                        font-size:56px;
-                        font-weight:900;
-                        margin-bottom:15px;
-                        text-transform:uppercase;
-                        text-align:center;
-                    ">
-                        {label}
-                    </div>
-                    <div style="font-size:20px;">Confidence: {score*100:.1f}%</div>
-                    <div style="font-size:20px;">Time: {time_str}</div>
-                    <hr style="border:1px solid rgba(255,255,255,0.7); margin:20px 0;">
-                    <div style="font-size:20px;">Source → Destination: {src_ip} → {dst_ip}:{dst_port}</div>
-                    <div style="font-size:20px; margin-top:6px;">Protocol: {protocol}</div>
-                    <div style="font-size:20px; margin-top:6px;">Bytes: {total_bytes}</div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
+# =========================
+# LIVE EVENTS
+# =========================
+st.subheader("⚡ Live Traffic Classification")
 
-    time.sleep(1)
+rows = []
+
+for e in list(st.session_state.events)[:30]:
+    pred = e["prediction"].lower()
+    rows.append({
+        "Time": time.strftime("%H:%M:%S", time.localtime(e["time"])),
+        "Label": e["prediction"],
+        "Confidence": round(e["confidence"], 2),
+        "Source IP": e["flow"].get("src_ip"),
+        "Destination IP": e["flow"].get("dst_ip"),
+        "Src Port": e["flow"].get("src_port"),
+        "Dst Port": e["flow"].get("dst_port"),
+        "Protocol": e["flow"].get("protocol"),
+        "Status": "🟢 Normal" if pred in ("normal", "benign") else "🔴 Attack"
+    })
+
+if rows:
+    df = pd.DataFrame(rows)
+
+    # Color-coding rows
+    def highlight(row):
+        if "Attack" in row["Status"]:
+            return ["background-color: #ffcccc"] * len(row)
+        else:
+            return ["background-color: #ccffcc"] * len(row)
+
+    st.dataframe(
+        df.style.apply(highlight, axis=1),
+        use_container_width=True,
+        height=500
+    )
+else:
+    st.info("Waiting for live traffic...")
+
+# =========================
+# STATS
+# =========================
+st.subheader("📊 Traffic Summary")
+
+if rows:
+    df = pd.DataFrame(rows)
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Total Events", len(df))
+    col2.metric("Normal", sum(df["Status"] == "🟢 Normal"))
+    col3.metric("Attacks", sum(df["Status"] == "🔴 Attack"))
+
+    st.bar_chart(df["Label"].value_counts())
+
+# =========================
+# FOOTER
+# =========================
+st.caption("© IDS Project | Live ML-based Intrusion Detection")
